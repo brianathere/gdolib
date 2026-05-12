@@ -200,6 +200,19 @@ esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg);
 esp_err_t gdo_get_status(gdo_status_t *status);
 
 /**
+ * @brief Requests a fresh read-only status update from the GDO.
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not started,
+ * ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if encoding fails.
+*/
+esp_err_t gdo_request_status(void);
+
+/**
+ * @brief Gets the millisecond timestamp of the last valid packet received from the GDO.
+ * @return Timestamp from esp_timer_get_time() / 1000, or 0 if no valid packet has been decoded.
+*/
+uint32_t gdo_get_last_rx_ms(void);
+
+/**
  * @brief Starts the task that syncs the state of the GDO with the controller.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, ESP_ERR_NOT_FINISHED if the task is already running.
 */

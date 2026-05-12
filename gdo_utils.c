@@ -214,57 +214,104 @@ void print_buffer(gdo_protocol_type_t protocol, uint8_t* buf, bool is_tx) {
 }
 
 const char* gdo_door_state_to_string(gdo_door_state_t state) {
-    return gdo_door_state_str[state];
+    if (state >= GDO_DOOR_STATE_UNKNOWN && state < GDO_DOOR_STATE_MAX) {
+        return gdo_door_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_light_state_to_string(gdo_light_state_t state) {
-    return gdo_light_state_str[state];
+    if (state >= GDO_LIGHT_STATE_OFF && state <= GDO_LIGHT_STATE_MAX) {
+        return gdo_light_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_lock_state_to_string(gdo_lock_state_t state) {
-    return gdo_lock_state_str[state];
+    if (state >= GDO_LOCK_STATE_UNLOCKED && state <= GDO_LOCK_STATE_MAX) {
+        return gdo_lock_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_motion_state_to_string(gdo_motion_state_t state) {
-    return gdo_motion_state_str[state];
+    if (state >= GDO_MOTION_STATE_CLEAR && state <= GDO_MOTION_STATE_MAX) {
+        return gdo_motion_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_obstruction_state_to_string(gdo_obstruction_state_t state) {
-    return gdo_obstruction_state_str[state];
+    if (state >= GDO_OBSTRUCTION_STATE_OBSTRUCTED && state <= GDO_OBSTRUCTION_STATE_MAX) {
+        return gdo_obstruction_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_motor_state_to_string(gdo_motor_state_t state) {
-    return gdo_motor_state_str[state];
+    if (state >= GDO_MOTOR_STATE_OFF && state <= GDO_MOTOR_STATE_MAX) {
+        return gdo_motor_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_button_state_to_string(gdo_button_state_t state) {
-    return gdo_button_state_str[state];
+    if (state >= GDO_BUTTON_STATE_PRESSED && state <= GDO_BUTTON_STATE_MAX) {
+        return gdo_button_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_battery_state_to_string(gdo_battery_state_t state) {
-    return gdo_battery_state_str[state];
+    switch (state) {
+    case GDO_BATT_STATE_CHARGING:
+        return "Charging";
+    case GDO_BATT_STATE_FULL:
+        return "Full";
+    case GDO_BATT_STATE_UNKNOWN:
+    default:
+        return "Unknown";
+    }
 }
 
 const char* gdo_learn_state_to_string(gdo_learn_state_t state) {
-    return gdo_learn_state_str[state];
+    if (state >= GDO_LEARN_STATE_INACTIVE && state <= GDO_LEARN_STATE_MAX) {
+        return gdo_learn_state_str[state];
+    }
+    return "Unknown";
 }
 
 const char* gdo_paired_device_type_to_string(gdo_paired_device_type_t type) {
-    return gdo_paired_device_type_str[type];
+    if (type >= GDO_PAIRED_DEVICE_TYPE_ALL && type <= GDO_PAIRED_DEVICE_TYPE_MAX) {
+        return gdo_paired_device_type_str[type];
+    }
+    return "Unknown";
 }
 
 const char* gdo_light_action_to_string(gdo_light_action_t action) {
-    return gdo_light_action_str[action];
+    if (action >= GDO_LIGHT_ACTION_OFF && action <= GDO_LIGHT_ACTION_MAX) {
+        return gdo_light_action_str[action];
+    }
+    return "Unknown";
 }
 
 const char* gdo_lock_action_to_string(gdo_lock_action_t action) {
-    return gdo_lock_action_str[action];
+    if (action >= GDO_LOCK_ACTION_UNLOCK && action <= GDO_LOCK_ACTION_MAX) {
+        return gdo_lock_action_str[action];
+    }
+    return "Unknown";
 }
 
 const char* gdo_door_action_to_string(gdo_door_action_t action) {
-    return gdo_door_action_str[action];
+    if (action >= GDO_DOOR_ACTION_CLOSE && action <= GDO_DOOR_ACTION_MAX) {
+        return gdo_door_action_str[action];
+    }
+    return "Unknown";
 }
 
 const char* gdo_protocol_type_to_string(gdo_protocol_type_t protocol) {
-    return gdo_protocol_type_str[protocol];
+    if (protocol >= 0 && protocol < GDO_PROTOCOL_MAX) {
+        return gdo_protocol_type_str[protocol];
+    }
+    return "Unknown";
 }
