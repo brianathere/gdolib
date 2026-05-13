@@ -22,6 +22,10 @@
 #define __STDC_FORMAT_MACROS 1
 #include <inttypes.h>
 
+#define GDO_V2_PACKET_LEN 19U
+#define GDO_V1_PACKET_LEN 1U
+#define GDO_TX_BASE_TIMEOUT_MS 3000U
+#define GDO_MAX_TX_DELAY_MS 60000U
 
 /***************************** LOCAL FUNCTION DECLARATIONS ****************************/
 static void obst_isr_handler(void* arg);
@@ -47,17 +51,19 @@ static void update_ttc(uint16_t ttc_seconds);
 static void update_paired_devices(gdo_paired_device_type_t type, uint8_t count);
 static void update_battery_state(gdo_battery_state_t battery_state);
 static void update_door_state(const gdo_door_state_t door_state);
-static void decode_packet(uint8_t *packet);
+static bool decode_packet(uint8_t *packet);
 static esp_err_t get_status();
 static esp_err_t get_openings();
 static esp_err_t send_door_action(gdo_door_action_t action);
-static esp_err_t transmit_packet(uint8_t *packet);
+static esp_err_t transmit_packet(gdo_tx_message_t *message);
 static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2);
+static esp_err_t queue_v2_door_action_pair(gdo_door_action_t action);
 static esp_err_t queue_v1_command(gdo_v1_command_t command);
 static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_us);
 static esp_err_t schedule_event(gdo_event_type_t event, uint32_t time_us);
 static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd);
 static esp_err_t queue_event(gdo_event_t event);
+static void drain_tx_queue(void);
 
 
 /******************************** GLOBAL VARIABLES ************************************/
@@ -529,12 +535,12 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
         .cmd = (uint32_t)GDO_DOOR_ACTION_STOP,
         .door_cmd = true,
     };
-    err = schedule_command(&args, duration_ms * 1000);
+    err = send_door_action(action);
     if (err != ESP_OK) {
         return err;
     }
 
-    err = send_door_action(action);
+    err = schedule_command(&args, duration_ms * 1000);
     if (err == ESP_OK) {
         g_status.door_target = target;
     }
@@ -650,6 +656,10 @@ esp_err_t gdo_lock_toggle(void) {
     }
 
     return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_TOGGLE, 0, 0);
+}
+
+esp_err_t gdo_toggle_lock(void) {
+    return gdo_lock_toggle();
 }
 
 /**
@@ -819,7 +829,7 @@ esp_err_t gdo_set_close_duration(uint16_t ms) {
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the time is invalid.
 */
 esp_err_t gdo_set_min_command_interval(uint32_t ms) {
-    if (ms < 50) {
+    if (ms < 50 || ms > GDO_MAX_TX_DELAY_MS) {
         ESP_LOGE(TAG, "Invalid minimum command interval: %" PRIu32, ms);
         return ESP_ERR_INVALID_ARG;
     }
@@ -899,6 +909,7 @@ static void gdo_sync_task(void* arg) {
     uart_set_parity(g_config.uart_num, UART_PARITY_DISABLE);
     uart_flush(g_config.uart_num);
     xQueueReset(gdo_event_queue);
+    drain_tx_queue();
 
     for (;;) {
         if ((esp_timer_get_time() / 1000) > timeout) {
@@ -1025,7 +1036,6 @@ static void obst_timer_cb(void* arg) {
 
     if (obs_state != GDO_OBSTRUCTION_STATE_MAX && obs_state != g_status.obstruction) {
         update_obstruction_state(obs_state);
-        queue_event((gdo_event_t){GDO_EVENT_OBST});
     }
 }
 
@@ -1110,6 +1120,17 @@ static void scheduled_event_timer_cb(void* arg) {
 }
 
 /******************************* COMMAND FUNCTIONS ************************************/
+
+static void drain_tx_queue(void) {
+    if (!gdo_tx_queue) {
+        return;
+    }
+
+    gdo_tx_message_t message = {};
+    while (xQueueReceive(gdo_tx_queue, &message, 0) == pdTRUE) {
+        free(message.packet);
+    }
+}
 
 /**
  * @brief Creates a timer to send a command at a specific time.
@@ -1235,16 +1256,18 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t by
         return ESP_ERR_INVALID_STATE;
     }
 
-    gdo_tx_message_t message;
+    gdo_tx_message_t message = {};
     message.cmd = command;
-    message.packet = (uint8_t*)malloc(19); // will be freed in the gdo_main_task
+    message.protocol = g_status.protocol;
+    message.packet_len = (message.protocol == GDO_PROTOCOL_SEC_PLUS_V2) ? GDO_V2_PACKET_LEN : GDO_V1_PACKET_LEN;
+    message.packet = (uint8_t*)malloc(message.packet_len); // will be freed in the gdo_main_task
     if (!message.packet) {
         return ESP_ERR_NO_MEM;
     }
     message.sent_ms = esp_timer_get_time() / 1000;
 
     // if we are here without a protocol defined then V1 testing failed, proceed with v2
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+    if (message.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
         uint64_t cmd = command;
         uint64_t fixed = ((cmd & ~0xff) << 24) | g_status.client_id;
         uint32_t data = (byte2 << 24) | (byte1 << 16) | (nibble << 8) | (cmd & 0xff);
@@ -1254,16 +1277,55 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t by
             return ESP_FAIL;
         }
 
-        g_status.rolling_code++;
     } else {
         *message.packet = command;
     }
 
-    print_buffer(g_status.protocol, message.packet, true);
+    print_buffer(message.protocol, message.packet, true);
     if (xQueueSendToBack(gdo_tx_queue, &message, 0) == pdFALSE) {
         free(message.packet);
         return ESP_ERR_NO_MEM;
     }
+    if (message.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+        g_status.rolling_code++;
+    }
+
+    return queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+}
+
+static esp_err_t queue_v2_door_action_pair(gdo_door_action_t action) {
+    if (!gdo_tx_queue) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    gdo_tx_message_t message = {};
+    message.cmd = GDO_CMD_DOOR_ACTION;
+    message.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+    message.packet_len = GDO_V2_PACKET_LEN * 2;
+    message.sent_ms = esp_timer_get_time() / 1000;
+    message.packet = (uint8_t*)malloc(message.packet_len);
+    if (!message.packet) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    uint32_t rolling = g_status.rolling_code;
+    uint64_t fixed = (((uint64_t)GDO_CMD_DOOR_ACTION & ~0xffULL) << 24) | g_status.client_id;
+    uint32_t press_data = (1U << 24) | (1U << 16) | ((uint32_t)action << 8) | (GDO_CMD_DOOR_ACTION & 0xff);
+    uint32_t release_data = (1U << 24) | ((uint32_t)action << 8) | (GDO_CMD_DOOR_ACTION & 0xff);
+
+    if (encode_wireline(rolling, fixed, press_data, message.packet) != 0 ||
+        encode_wireline(rolling, fixed, release_data, message.packet + GDO_V2_PACKET_LEN) != 0) {
+        free(message.packet);
+        return ESP_FAIL;
+    }
+
+    print_buffer(message.protocol, message.packet, true);
+    print_buffer(message.protocol, message.packet + GDO_V2_PACKET_LEN, true);
+    if (xQueueSendToBack(gdo_tx_queue, &message, 0) == pdFALSE) {
+        free(message.packet);
+        return ESP_ERR_NO_MEM;
+    }
+    g_status.rolling_code = rolling + 1;
 
     return queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
 }
@@ -1273,50 +1335,63 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t by
  * @param packet The packet to send to the GDO.
  * @return ESP_OK on success, other non-zero errors from the UART driver.
 */
-static esp_err_t transmit_packet(uint8_t *packet) {
+static esp_err_t transmit_packet(gdo_tx_message_t *message) {
     esp_err_t err = ESP_OK;
 
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+    if (!message || !message->packet || message->packet_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (message->protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+        if (message->packet_len % GDO_V2_PACKET_LEN != 0) {
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        for (size_t offset = 0; offset < message->packet_len; offset += GDO_V2_PACKET_LEN) {
         // The packet transmission needs to start with a break, which is a low signal for approximately 13 bit times.
         // Since the UART driver does not support a break signal, we set the baud rate to 6900  and write a single
         // byte of 0x00 to simulate the break. 8 data bits + 1 start bit = ~1305us of low time, then 144us time high for the stop.
         // This is close enough to the 13 bit times required for a break.
-        err = uart_set_baudrate(g_config.uart_num, 6900);
-        if (err != ESP_OK) {
-            return err;
-        }
+            err = uart_set_baudrate(g_config.uart_num, 6900);
+            if (err != ESP_OK) {
+                return err;
+            }
 
-        uint8_t start = 0x0;
-        if (uart_write_bytes(g_config.uart_num, &start, 1) < 0) {
-            return ESP_FAIL;
-        }
+            uint8_t start = 0x0;
+            if (uart_write_bytes(g_config.uart_num, &start, 1) < 0) {
+                return ESP_FAIL;
+            }
 
-        // wait until sent then revert to 9600 baud to send the packet
-        err = uart_wait_tx_done(g_config.uart_num, portMAX_DELAY);
-        if (err != ESP_OK) {
-            return err;
-        }
+            // wait until sent then revert to 9600 baud to send the packet
+            err = uart_wait_tx_done(g_config.uart_num, portMAX_DELAY);
+            if (err != ESP_OK) {
+                return err;
+            }
 
-        err = uart_set_baudrate(g_config.uart_num, 9600);
-        if (err != ESP_OK) {
-            return err;
-        }
+            err = uart_set_baudrate(g_config.uart_num, 9600);
+            if (err != ESP_OK) {
+                return err;
+            }
 
-        if (uart_write_bytes(g_config.uart_num, packet, GDO_PACKET_SIZE) < 0) {
-            return ESP_FAIL;
-        }
+            if (uart_write_bytes(g_config.uart_num, message->packet + offset, GDO_V2_PACKET_LEN) < 0) {
+                return ESP_FAIL;
+            }
 
-        // make sure to finish this packet before returning incase there is another in the queue
-        // so we don't change the baud rate in the middle of this packet
-        err = uart_wait_tx_done(g_config.uart_num, portMAX_DELAY);
-        if (err != ESP_OK) {
-            return err;
+            // make sure to finish this packet before returning incase there is another in the queue
+            // so we don't change the baud rate in the middle of this packet
+            err = uart_wait_tx_done(g_config.uart_num, portMAX_DELAY);
+            if (err != ESP_OK) {
+                return err;
+            }
         }
 
         // flush the rx buffer since it will now have the data we just sent.
         err = uart_flush_input(g_config.uart_num);
     } else { // secplus v1, just send the byte
-        if (uart_write_bytes(g_config.uart_num, packet, 1) < 0) {
+        if (message->packet_len != GDO_V1_PACKET_LEN) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (uart_write_bytes(g_config.uart_num, message->packet, GDO_V1_PACKET_LEN) < 0) {
             return ESP_FAIL;
         }
     }
@@ -1368,7 +1443,7 @@ static void decode_v1_packet(uint8_t *packet) {
  * @brief Decodes a packet received from the GDO and updates the status.
  * @param packet The packet received from the GDO.
 */
-static void decode_packet(uint8_t *packet) {
+static bool decode_packet(uint8_t *packet) {
     uint32_t rolling = 0;
     uint64_t fixed = 0;
     uint32_t data = 0;
@@ -1377,13 +1452,16 @@ static void decode_packet(uint8_t *packet) {
     static uint32_t last_obstruction_time = 0;
     static bool obst_clear_from_status = false;
 
-    decode_wireline(packet, &rolling, &fixed, &data);
+    if (decode_wireline(packet, &rolling, &fixed, &data) != 0) {
+        ESP_LOGW(TAG, "Ignoring malformed wireline packet");
+        return false;
+    }
 
     data &= ~0xf000;
 
     if ((fixed & 0xFFFFFFFF) == g_status.client_id) { // my commands
         ESP_LOGE(TAG, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
-        return;
+        return true;
     } else {
         ESP_LOGI(TAG, "received rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
     }
@@ -1426,8 +1504,7 @@ static void decode_packet(uint8_t *packet) {
         update_battery_state(byte1);
     } else if (cmd == GDO_CMD_OBST_1) {
         if (g_status.door == GDO_DOOR_STATE_OPEN || g_status.door == GDO_DOOR_STATE_CLOSING) {
-            g_status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
-            queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
+            update_door_state(GDO_DOOR_STATE_OPEN); // if the obstruction sensor tripped the door will go back to open state.
         }
 
         /*
@@ -1456,6 +1533,7 @@ static void decode_packet(uint8_t *packet) {
     } else {
         ESP_LOGD(TAG, "Unhandled command: %03x (%s)", cmd, cmd_to_string(cmd));
     }
+    return true;
 }
 
 /**
@@ -1466,8 +1544,9 @@ static void gdo_main_task(void* arg) {
     uint16_t rx_buf_index = 0;
     uint8_t rx_pending = 0;
     gdo_tx_message_t tx_message = {};
-    gdo_event_t event = {};
-    gdo_cb_event_t cb_event = GDO_CB_EVENT_MAX;
+    gdo_event_t event;
+    memset(&event, 0, sizeof(event));
+    gdo_cb_event_t cb_event;
     esp_err_t err = ESP_OK;
     uint32_t last_tx_time = 0;
 
@@ -1543,8 +1622,9 @@ static void gdo_main_task(void* arg) {
                             }
 
                             print_buffer(g_status.protocol, rx_buffer, false);
-                            g_last_rx_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
-                            decode_packet(rx_buffer);
+                            if (decode_packet(rx_buffer)) {
+                                g_last_rx_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+                            }
                         } else {
                             ESP_LOGE(TAG, "RX buffer read error, %u pending messages.", rx_pending);
                         }
@@ -1640,12 +1720,13 @@ static void gdo_main_task(void* arg) {
 
                 err = ESP_OK;
                 if (xQueueReceive(gdo_tx_queue, &tx_message, 0) == pdTRUE) {
-                    if (now - tx_message.sent_ms > 3000) {
+                    uint32_t timeout_ms = g_tx_delay_ms + GDO_TX_BASE_TIMEOUT_MS;
+                    if (now - tx_message.sent_ms > timeout_ms) {
                         err = ESP_ERR_TIMEOUT;
                     } else {
                         uint8_t retry_count = 2;
                         do {
-                            err = transmit_packet(tx_message.packet);
+                            err = transmit_packet(&tx_message);
                         } while (err != ESP_OK && --retry_count);
                     }
 
@@ -1656,7 +1737,7 @@ static void gdo_main_task(void* arg) {
                 }
 
                 if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to TX message: %s - %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
+                    ESP_LOGE(TAG, "Failed to TX message: %s - %s", tx_message.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
                     // TODO: send message to app about the failure
                 } else {
@@ -1857,18 +1938,11 @@ inline static esp_err_t get_openings() {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
 inline static esp_err_t send_door_action(gdo_door_action_t action) {
-    esp_err_t err = ESP_OK;
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
         return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS);
-    } else {
-        err = queue_command(GDO_CMD_DOOR_ACTION, action, 1, 1);
-        if (err == ESP_OK) {
-            --g_status.rolling_code; // only increment after the second command
-            err = queue_command(GDO_CMD_DOOR_ACTION, action, 0, 1);
-        }
     }
 
-    return err;
+    return queue_v2_door_action_pair(action);
 }
 
 /**
@@ -1921,10 +1995,8 @@ inline static void update_obstruction_state(gdo_obstruction_state_t obstruction_
     }
 
     ESP_LOGD(TAG, "Obstruction state: %s", gdo_obstruction_state_to_string(obstruction_state));
-    if (obstruction_state != g_status.obstruction) {
-        g_status.obstruction = obstruction_state;
-        queue_event((gdo_event_t){GDO_EVENT_OBST});
-    }
+    g_status.obstruction = obstruction_state;
+    queue_event((gdo_event_t){GDO_EVENT_OBST});
 }
 
 /**

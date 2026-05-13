@@ -285,6 +285,7 @@ esp_err_t gdo_unlock(void);
  * @return ESP_OK on success, ESP_ERR_NOT_FOUND if current state is unknown,
  * ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
+esp_err_t gdo_lock_toggle(void);
 esp_err_t gdo_toggle_lock(void);
 
 /**

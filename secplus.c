@@ -61,6 +61,9 @@ int8_t decode_v1(const uint8_t *symbols1, const uint8_t *symbols2,
     acc = 0;
     for (i = 0; i < 20; i += 2) {
       digit = symbols[i];
+      if (digit > 2 || symbols[i + 1] > 2) {
+        return -1;
+      }
       rolling_reversed = (rolling_reversed * 3) + digit;
       acc += digit;
 
@@ -280,7 +283,7 @@ static void encode_v2_half_parts(const uint32_t rolling, const uint32_t fixed,
   parts[1] = ((fixed & 0x3ff) << 8) | (data & 0xff);
   parts[2] = rolling;
 
-  packet_half[0] = (uint8_t)rolling;
+  packet_half[0] = (uint8_t)(rolling & 0xffu);
 
   v2_scramble(parts, frame_type, packet_half);
 }
@@ -366,7 +369,8 @@ static int8_t decode_v2_half(const uint8_t frame_type,
                              const uint8_t *packet_half, uint32_t *rolling,
                              uint32_t *fixed, uint16_t *data) {
   int8_t err = 0;
-  const uint8_t indicator = (packet_half[0] << 2) | (packet_half[1] >> 6);
+  const uint8_t indicator =
+      (uint8_t)(((packet_half[0] & 0x3fu) << 2) | (packet_half[1] >> 6));
 
   if ((packet_half[0] >> 6) != frame_type) {
     return -1;

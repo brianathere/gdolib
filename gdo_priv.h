@@ -22,6 +22,7 @@
 extern "C" {
 #endif // __cplusplus
 
+#include <stddef.h>
 #include <esp_timer.h>
 #include "gdo.h"
 #include "esp_log.h"
@@ -134,6 +135,8 @@ typedef struct {
     gdo_command_t cmd;
     uint32_t sent_ms;
     uint8_t *packet;
+    size_t packet_len;
+    gdo_protocol_type_t protocol;
 } gdo_tx_message_t;
 
 typedef struct {
